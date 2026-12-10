@@ -1,10 +1,12 @@
 #!python
 # coding=utf-8
+import ftplib
 import os
 import sys
 import shutil
 import argparse
 import tempfile
+import time
 from pathlib import Path
 from copy import deepcopy
 from datetime import datetime
@@ -20,7 +22,7 @@ from pyinotify import (
     Notifier,
     NotifierError,
     ProcessEvent,
-    WatchManager
+    WatchManager,
 )
 
 from gutils import setup_cli_logger
@@ -28,17 +30,17 @@ from gutils.nc import check_dataset
 from gutils.submission.ftp import connect_ftp_auto
 
 import logging
+
 L = logging.getLogger(__name__)
 
 
 class NetcdfProcessor(ProcessEvent):
     def __call__(self, event):
-        if os.path.splitext(event.name)[-1] in ['.nc'] and 'delayed' not in event.name:
+        if os.path.splitext(event.name)[-1] in [".nc"] and "delayed" not in event.name:
             super().__call__(event)
 
 
 class Netcdf2FtpProcessor(NetcdfProcessor):
-
     def my_init(self, ftp_url, ftp_user, ftp_pass):
         self.ftp_url = ftp_url
         self.ftp_user = ftp_user
@@ -55,37 +57,45 @@ class Netcdf2FtpProcessor(NetcdfProcessor):
         if check_dataset(args) == 0:
             self.upload_file(event)
 
-    def upload_file(self, event):
-        try:
-            ftp_kwargs = {
-                'host': self.ftp_url,
-                'user': self.ftp_user,
-                'passwd': self.ftp_pass,
-                'timeout': self.ftp_timeout
-            }
+    def upload_file(self, event, max_attempts: int = 3, retry_delay_seconds: int = 3):
+        if max_attempts < 1:
+            raise ValueError("Maximum number of attempts must be >= 1")
+        for attempt_number in range(1, max_attempts + 1):
+            try:
+                ftp_kwargs = {
+                    "host": self.ftp_url,
+                    "user": self.ftp_user,
+                    "passwd": self.ftp_pass,
+                    "timeout": self.ftp_timeout,
+                }
 
-            with connect_ftp_auto(**ftp_kwargs) as ftp:
+                with connect_ftp_auto(**ftp_kwargs) as ftp:
+                    with nc4.Dataset(event.pathname) as ncd:
+                        if not hasattr(ncd, "id"):
+                            raise ValueError("No 'id' global attribute")
+                        # Change into the correct deployment directory
+                        try:
+                            ftp.cwd(ncd.id)
+                            # FIXME: error could bubble up to outer exception
+                            # handler if write permissions aren't present
+                        except ftplib.all_errors:
+                            ftp.mkd(ncd.id)
+                            ftp.cwd(ncd.id)
 
-                with nc4.Dataset(event.pathname) as ncd:
-                    if not hasattr(ncd, 'id'):
-                        raise ValueError("No 'id' global attribute")
-                    # Change into the correct deployment directory
-                    try:
-                        ftp.cwd(ncd.id)
-                    except BaseException:
-                        ftp.mkd(ncd.id)
-                        ftp.cwd(ncd.id)
+                    with open(event.pathname, "rb") as fp:
+                        # Upload NetCDF file
+                        ftp.storbinary("STOR {}".format(event.name), fp)
+                        L.info("Uploaded file: {}".format(event.name))
+                        break
 
-                with open(event.pathname, 'rb') as fp:
-                    # Upload NetCDF file
-                    ftp.storbinary(
-                        'STOR {}'.format(event.name),
-                        fp
+            except ftplib.all_errors as e:
+                L.error(
+                    "Could not upload: {} to {}. {}.".format(
+                        event.pathname, self.ftp_url, e
                     )
-                    L.info("Uploaded file: {}".format(event.name))
-
-        except BaseException as e:
-            L.error('Could not upload: {} to {}. {}.'.format(event.pathname, self.ftp_url, e))
+                )
+                if attempt_number < max_attempts:
+                    time.sleep(retry_delay_seconds)
 
 
 def create_ftp_arg_parser():
